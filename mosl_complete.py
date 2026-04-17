@@ -1,11 +1,10 @@
 # ================================================================
 # MoSL — Moroccan Sign Language Classification
-# Complete Kaggle script — Steps 1 to 12
+# Complete script — Steps 1 to 12
 # ================================================================
 
 # ----------------------------------------------------------------
 # STEP 1 — INSTALL LIBRARIES
-# Run this cell first, then restart the kernel.
 # ----------------------------------------------------------------
 import subprocess, sys
 
@@ -50,13 +49,25 @@ print(f"Device: {DEVICE}")
 # ----------------------------------------------------------------
 # STEP 3 — DATASET EXPLORATION
 # ----------------------------------------------------------------
-DATASET_ROOT = "/kaggle/input/datasets/soufianebou/dataset-sign-language/vedios-dataset"
-CATEGORIES   = ["Letters", "Days_Months_Seasons", "Pronouns", "Diverse", "Numbers"]
+BASE_DIR     = os.path.dirname(os.path.abspath(__file__))
+DATASET_ROOT = os.path.join(BASE_DIR, "vedios-dataset")
+OUTPUT_DIR   = os.path.join(BASE_DIR, "output")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+# Map display names to actual folder names
+CATEGORY_FOLDERS = {
+    "Letters":            "mosl_videos_dataset_Letters",
+    "Days_Months_Seasons":"mosl_videos_dataset_days_months_seasons",
+    "Pronouns":           "mosl_videos_dataset_Pronouns",
+    "Diverse":            "mosl_videos_dataset_Diverse",
+    "Numbers":            "mosl_videos_dataset_Numbers",
+}
+CATEGORIES = list(CATEGORY_FOLDERS.keys())
 
 print("\n=== Dataset Structure ===")
 cat_counts = {}
-for cat in CATEGORIES:
-    folder = os.path.join(DATASET_ROOT, cat)
+for cat, folder_name in CATEGORY_FOLDERS.items():
+    folder = os.path.join(DATASET_ROOT, folder_name)
     if not os.path.isdir(folder):
         print(f"  [WARN] Missing: {folder}")
         cat_counts[cat] = 0
@@ -68,7 +79,6 @@ for cat in CATEGORIES:
 
 print(f"\nTotal videos: {sum(cat_counts.values())}")
 
-# Bar chart
 plt.figure(figsize=(9, 4))
 plt.bar(cat_counts.keys(), cat_counts.values(), color="steelblue", edgecolor="white")
 plt.title("Videos per Category — MoSL Dataset")
@@ -76,8 +86,8 @@ plt.xlabel("Category")
 plt.ylabel("Number of videos")
 plt.xticks(rotation=15)
 plt.tight_layout()
-plt.savefig("/kaggle/working/category_distribution.png", dpi=150)
-plt.show()
+plt.savefig(os.path.join(OUTPUT_DIR, "category_distribution.png"), dpi=150)
+plt.close()
 
 # ----------------------------------------------------------------
 # STEP 4 — DATA LOADING
@@ -86,20 +96,16 @@ plt.show()
 def extract_label(filename):
     """
     Derive a sign label from the video filename.
-    Strategy: strip extension, take the part before the first '(' or
-    trailing signer index (e.g. 'alef(1).mp4' -> 'alef').
-    Falls back to the full stem if no separator is found.
+    Strips signer index suffixes: 'alef(1).mp4' -> 'alef', 'word_1.mp4' -> 'word'.
     """
     stem = os.path.splitext(filename)[0]
-    # Remove trailing parenthesised signer index: word(N) -> word
     stem = re.sub(r"\(\d+\)$", "", stem).strip()
-    # Remove trailing underscore + digits: word_1 -> word
     stem = re.sub(r"_\d+$", "", stem).strip()
     return stem if stem else "unknown"
 
 records = []
-for cat in CATEGORIES:
-    folder = os.path.join(DATASET_ROOT, cat)
+for cat, folder_name in CATEGORY_FOLDERS.items():
+    folder = os.path.join(DATASET_ROOT, folder_name)
     if not os.path.isdir(folder):
         continue
     for fname in sorted(os.listdir(folder)):
@@ -113,7 +119,7 @@ for cat in CATEGORIES:
 df = pd.DataFrame(records)
 print(f"\nTotal records: {len(df)}")
 print(df.head(10).to_string(index=False))
-print(f"\nUnique labels : {df['label'].nunique()}")
+print(f"\nUnique labels: {df['label'].nunique()}")
 print(f"\nLabel distribution (top 20):")
 print(df["label"].value_counts().head(20).to_string())
 
@@ -127,9 +133,7 @@ IMG_SIZE         = 64
 
 
 def extract_frames(video_path, n_frames=FRAMES_PER_VIDEO, img_size=IMG_SIZE):
-    """
-    Returns ndarray (n_frames, img_size, img_size, 3) float32 in [0,1].
-    """
+    """Returns ndarray (n_frames, img_size, img_size, 3) float32 in [0,1]."""
     cap   = cv2.VideoCapture(video_path)
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
@@ -147,14 +151,12 @@ def extract_frames(video_path, n_frames=FRAMES_PER_VIDEO, img_size=IMG_SIZE):
                 frames.append(np.zeros((img_size, img_size, 3), dtype=np.float32))
     cap.release()
 
-    # Zero-pad if fewer than n_frames were collected
     while len(frames) < n_frames:
         frames.append(np.zeros((img_size, img_size, 3), dtype=np.float32))
 
     return np.array(frames[:n_frames], dtype=np.float32)  # (10, 64, 64, 3)
 
 
-# Build X and y
 X_list, y_list = [], []
 for _, row in tqdm(df.iterrows(), total=len(df), desc="Extracting frames"):
     frames = extract_frames(row["video_path"])
@@ -164,8 +166,8 @@ for _, row in tqdm(df.iterrows(), total=len(df), desc="Extracting frames"):
 X = np.array(X_list, dtype=np.float32)   # (N, 10, 64, 64, 3)
 y = np.array(y_list)
 
-print(f"\nX shape : {X.shape}")
-print(f"y shape : {y.shape}")
+print(f"\nX shape: {X.shape}")
+print(f"y shape: {y.shape}")
 
 # ----------------------------------------------------------------
 # STEP 6 — LABEL ENCODING & TRAIN/TEST SPLIT
@@ -181,17 +183,16 @@ X_train, X_test, y_train, y_test = train_test_split(
     random_state=42,
     stratify=y_enc,
 )
-print(f"Train samples : {len(X_train)}")
-print(f"Test  samples : {len(X_test)}")
+print(f"Train samples: {len(X_train)}")
+print(f"Test  samples: {len(X_test)}")
 
 # ----------------------------------------------------------------
 # STEP 7 — PYTORCH DATASET & DATALOADER
-# getitem returns tensor (3, frames, H, W) — channels first.
 # ----------------------------------------------------------------
 class MoSLDataset(Dataset):
     """
-    Input  X : (N, frames, H, W, C)  float32
-    Output   : tensor (C, frames, H, W) = (3, 10, 64, 64)
+    Input  X: (N, frames, H, W, C) float32
+    Output  : tensor (C, frames, H, W) = (3, 10, 64, 64)
     """
     def __init__(self, X, y):
         self.X = torch.tensor(X, dtype=torch.float32)
@@ -213,14 +214,11 @@ test_ds  = MoSLDataset(X_test,  y_test)
 train_dl = DataLoader(train_ds, batch_size=BATCH_SIZE, shuffle=True,  num_workers=0)
 test_dl  = DataLoader(test_ds,  batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
 
-print(f"\nTrain batches : {len(train_dl)}")
-print(f"Test  batches : {len(test_dl)}")
+print(f"\nTrain batches: {len(train_dl)}")
+print(f"Test  batches: {len(test_dl)}")
 
 # ----------------------------------------------------------------
 # STEP 8 — CNN MODEL ARCHITECTURE
-# 3 Conv blocks -> Flatten -> Dropout -> FC -> Dropout -> Output
-# Input shape : (B, 3, 10, 64, 64)
-# We collapse the frames dimension into channels: 3*10 = 30 channels.
 # ----------------------------------------------------------------
 class MoSLClassifier(nn.Module):
     """
@@ -235,19 +233,19 @@ class MoSLClassifier(nn.Module):
             nn.Conv2d(in_ch, 16, kernel_size=3, padding=1),
             nn.BatchNorm2d(16),
             nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),          # 64 -> 32
+            nn.MaxPool2d(2),
         )
         self.conv2 = nn.Sequential(
             nn.Conv2d(16, 32, kernel_size=3, padding=1),
             nn.BatchNorm2d(32),
             nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),          # 32 -> 16
+            nn.MaxPool2d(2),
         )
         self.conv3 = nn.Sequential(
             nn.Conv2d(32, 64, kernel_size=3, padding=1),
             nn.BatchNorm2d(64),
             nn.ReLU(inplace=True),
-            nn.MaxPool2d(2),          # 16 -> 8
+            nn.MaxPool2d(2),
         )
         self.head = nn.Sequential(
             nn.Flatten(),
@@ -259,9 +257,8 @@ class MoSLClassifier(nn.Module):
         )
 
     def forward(self, x):
-        # x : (B, C, frames, H, W)
         B, C, F, H, W = x.shape
-        x = x.reshape(B, C * F, H, W)   # (B, 30, 64, 64)
+        x = x.reshape(B, C * F, H, W)
         x = self.conv1(x)
         x = self.conv2(x)
         x = self.conv3(x)
@@ -282,7 +279,7 @@ optimizer = optim.Adam(model.parameters(), lr=1e-3)
 train_acc_history = []
 test_acc_history  = []
 best_test_acc     = 0.0
-best_model_path   = "/kaggle/working/best_model.pth"
+best_model_path   = os.path.join(OUTPUT_DIR, "best_model.pth")
 
 
 def run_epoch(loader, train=True):
@@ -335,7 +332,6 @@ print(f"\nBest test accuracy: {best_test_acc:.4f}")
 # ----------------------------------------------------------------
 # STEP 10 — EVALUATION METRICS
 # ----------------------------------------------------------------
-# Load best model weights before evaluating
 model.load_state_dict(torch.load(best_model_path, map_location=DEVICE))
 model.eval()
 
@@ -351,7 +347,7 @@ all_preds  = np.array(all_preds)
 all_labels = np.array(all_labels)
 
 final_test_acc = (all_preds == all_labels).mean()
-print(f"\nFinal Test Accuracy : {final_test_acc:.4f} ({final_test_acc*100:.2f}%)")
+print(f"\nFinal Test Accuracy: {final_test_acc:.4f} ({final_test_acc*100:.2f}%)")
 
 print("\n=== Classification Report ===")
 print(classification_report(
@@ -360,7 +356,6 @@ print(classification_report(
     zero_division=0,
 ))
 
-# Confusion matrix heatmap
 cm = confusion_matrix(all_labels, all_preds)
 plt.figure(figsize=(max(8, NUM_CLASSES // 2), max(6, NUM_CLASSES // 2)))
 sns.heatmap(
@@ -373,9 +368,9 @@ plt.xlabel("Predicted label")
 plt.xticks(rotation=45, ha="right", fontsize=7)
 plt.yticks(rotation=0, fontsize=7)
 plt.tight_layout()
-plt.savefig("/kaggle/working/confusion_matrix.png", dpi=150)
-plt.show()
-print("Saved: confusion_matrix.png")
+plt.savefig(os.path.join(OUTPUT_DIR, "confusion_matrix.png"), dpi=150)
+plt.close()
+print(f"Saved: {os.path.join(OUTPUT_DIR, 'confusion_matrix.png')}")
 
 # ----------------------------------------------------------------
 # STEP 11 — TRAINING CURVES
@@ -389,39 +384,37 @@ plt.ylabel("Accuracy")
 plt.legend()
 plt.grid(alpha=0.3)
 plt.tight_layout()
-plt.savefig("/kaggle/working/training_curves.png", dpi=150)
-plt.show()
-print("Saved: training_curves.png")
+plt.savefig(os.path.join(OUTPUT_DIR, "training_curves.png"), dpi=150)
+plt.close()
+print(f"Saved: {os.path.join(OUTPUT_DIR, 'training_curves.png')}")
 print(f"Final test accuracy: {final_test_acc:.4f}")
 
 # ----------------------------------------------------------------
 # STEP 12 — SAVE MODEL & RESULTS
 # ----------------------------------------------------------------
-# Full checkpoint
 torch.save(
     {
-        "model_state_dict":        model.state_dict(),
-        "label_encoder":           le,
-        "classes":                 le.classes_.tolist(),
-        "test_accuracy":           float(final_test_acc),
-        "train_accuracy_history":  train_acc_history,
-        "test_accuracy_history":   test_acc_history,
+        "model_state_dict":       model.state_dict(),
+        "label_encoder":          le,
+        "classes":                le.classes_.tolist(),
+        "test_accuracy":          float(final_test_acc),
+        "train_accuracy_history": train_acc_history,
+        "test_accuracy_history":  test_acc_history,
     },
-    "/kaggle/working/mosl_checkpoint.pth",
+    os.path.join(OUTPUT_DIR, "mosl_checkpoint.pth"),
 )
-print("Saved: mosl_checkpoint.pth")
+print(f"Saved: {os.path.join(OUTPUT_DIR, 'mosl_checkpoint.pth')}")
 
-# Per-sample results CSV
 results_df = pd.DataFrame({
     "true_label":      le.inverse_transform(all_labels),
     "predicted_label": le.inverse_transform(all_preds),
     "correct":         (all_preds == all_labels).astype(int),
 })
-results_df.to_csv("/kaggle/working/test_results.csv", index=False)
-print("Saved: test_results.csv")
+results_df.to_csv(os.path.join(OUTPUT_DIR, "test_results.csv"), index=False)
+print(f"Saved: {os.path.join(OUTPUT_DIR, 'test_results.csv')}")
 print(f"\nSummary:")
-print(f"  Total test samples : {len(results_df)}")
-print(f"  Correct            : {results_df['correct'].sum()}")
-print(f"  Test accuracy      : {final_test_acc*100:.2f}%")
+print(f"  Total test samples: {len(results_df)}")
+print(f"  Correct           : {results_df['correct'].sum()}")
+print(f"  Test accuracy     : {final_test_acc*100:.2f}%")
 
 print("\nProject completed successfully!")

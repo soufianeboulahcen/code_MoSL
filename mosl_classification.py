@@ -10,7 +10,6 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
-from torchvision import transforms
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import confusion_matrix, classification_report
 import matplotlib.pyplot as plt
@@ -22,7 +21,7 @@ warnings.filterwarnings("ignore")
 # ─────────────────────────────────────────────
 # CONFIGURATION
 # ─────────────────────────────────────────────
-DATASET_PATH = "/kaggle/input/datasets/soufianebou/dataset-sign-language/vedios-dataset"
+DATASET_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vedios-dataset")
 CATEGORIES   = ["Diverse", "Numbers", "Letters"]
 FRAMES_PER_VIDEO = 10
 IMG_SIZE         = 64
@@ -31,21 +30,30 @@ EPOCHS           = 30
 LEARNING_RATE    = 1e-3
 TEST_SIZE        = 0.2
 RANDOM_SEED      = 42
-MODEL_SAVE_PATH  = "mosl_cnn_model.pth"
+OUTPUT_DIR       = os.path.join(os.path.dirname(os.path.abspath(__file__)), "output")
+MODEL_SAVE_PATH  = os.path.join(OUTPUT_DIR, "mosl_cnn_model.pth")
 
+os.makedirs(OUTPUT_DIR, exist_ok=True)
 torch.manual_seed(RANDOM_SEED)
 np.random.seed(RANDOM_SEED)
 DEVICE = torch.device("cpu")
 print(f"Device: {DEVICE}")
 
+# Map category labels to actual folder names
+FOLDER_MAP = {
+    "Diverse": "mosl_videos_dataset_Diverse",
+    "Numbers": "mosl_videos_dataset_Numbers",
+    "Letters": "mosl_videos_dataset_Letters",
+}
+
 
 # ─────────────────────────────────────────────
-# 1. EXTRACTION DES FRAMES
+# 1. FRAME EXTRACTION
 # ─────────────────────────────────────────────
 def extract_frames(video_path, num_frames=FRAMES_PER_VIDEO, img_size=IMG_SIZE):
     """
-    Extrait `num_frames` frames uniformément réparties dans la vidéo.
-    Retourne un tableau numpy de forme (num_frames, img_size, img_size, 3).
+    Returns ndarray (num_frames, img_size, img_size, 3) float32.
+    Frames are sampled uniformly. Missing frames repeat the last valid one.
     """
     cap = cv2.VideoCapture(video_path)
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -54,7 +62,6 @@ def extract_frames(video_path, num_frames=FRAMES_PER_VIDEO, img_size=IMG_SIZE):
         cap.release()
         return None
 
-    # Indices uniformément espacés
     indices = np.linspace(0, total_frames - 1, num_frames, dtype=int)
     frames = []
 
@@ -62,7 +69,6 @@ def extract_frames(video_path, num_frames=FRAMES_PER_VIDEO, img_size=IMG_SIZE):
         cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
         ret, frame = cap.read()
         if not ret:
-            # Si la frame est manquante, on duplique la dernière valide
             frame = frames[-1] if frames else np.zeros((img_size, img_size, 3), dtype=np.uint8)
         else:
             frame = cv2.resize(frame, (img_size, img_size))
@@ -71,29 +77,28 @@ def extract_frames(video_path, num_frames=FRAMES_PER_VIDEO, img_size=IMG_SIZE):
 
     cap.release()
 
-    if len(frames) < num_frames:
-        # Compléter si nécessaire
-        while len(frames) < num_frames:
-            frames.append(frames[-1])
+    while len(frames) < num_frames:
+        frames.append(frames[-1])
 
     return np.array(frames, dtype=np.float32)
 
 
 # ─────────────────────────────────────────────
-# 2. CHARGEMENT DU DATASET
+# 2. DATASET LOADING
 # ─────────────────────────────────────────────
 def load_dataset(dataset_path, categories):
     """
-    Parcourt les dossiers de catégories, extrait les frames de chaque vidéo.
-    Retourne X (données) et y (labels).
+    Walks category folders, extracts frames from each video.
+    Returns X (N, frames, H, W, C) and y (N,) integer labels.
     """
     X, y = [], []
     label_map = {cat: idx for idx, cat in enumerate(categories)}
 
     for category in categories:
-        folder = os.path.join(dataset_path, category)
+        folder_name = FOLDER_MAP.get(category, category)
+        folder = os.path.join(dataset_path, folder_name)
         if not os.path.exists(folder):
-            print(f"[AVERTISSEMENT] Dossier introuvable: {folder}")
+            print(f"[WARNING] Folder not found: {folder}")
             continue
 
         video_files = [
@@ -101,15 +106,13 @@ def load_dataset(dataset_path, categories):
             if f.lower().endswith((".mp4", ".avi", ".mov", ".mkv"))
         ]
 
-        print(f"\nChargement de '{category}' ({len(video_files)} vidéos)...")
+        print(f"\nLoading '{category}' ({len(video_files)} videos)...")
 
         for video_file in tqdm(video_files, desc=category):
             video_path = os.path.join(folder, video_file)
             frames = extract_frames(video_path)
-
             if frames is None:
                 continue
-
             X.append(frames)
             y.append(label_map[category])
 
@@ -117,72 +120,61 @@ def load_dataset(dataset_path, categories):
 
 
 # ─────────────────────────────────────────────
-# 3. DATASET PYTORCH
+# 3. PYTORCH DATASET
 # ─────────────────────────────────────────────
 class SignLanguageDataset(Dataset):
     """
-    Dataset PyTorch pour les vidéos de langue des signes.
-    Chaque échantillon est une séquence de frames aplaties en un tenseur 2D
-    de forme (frames * channels, height, width) pour le CNN.
+    Input  X: (N, frames, H, W, C)
+    Output  : tensor (frames*C, H, W) — channels-first for 2D CNN
     """
 
-    def __init__(self, X, y, transform=None):
-        # X: (N, frames, H, W, C) → normalisation [0, 1]
+    def __init__(self, X, y):
         self.X = torch.tensor(X / 255.0, dtype=torch.float32)
         self.y = torch.tensor(y, dtype=torch.long)
-        self.transform = transform
 
     def __len__(self):
         return len(self.y)
 
     def __getitem__(self, idx):
-        # Forme: (frames, H, W, C) → (frames*C, H, W) pour le CNN
-        frames = self.X[idx]                        # (10, 64, 64, 3)
-        frames = frames.permute(0, 3, 1, 2)         # (10, 3, 64, 64)
-        frames = frames.reshape(-1, IMG_SIZE, IMG_SIZE)  # (30, 64, 64)
+        frames = self.X[idx]                              # (10, 64, 64, 3)
+        frames = frames.permute(0, 3, 1, 2)               # (10, 3, 64, 64)
+        frames = frames.reshape(-1, IMG_SIZE, IMG_SIZE)   # (30, 64, 64)
         return frames, self.y[idx]
 
 
 # ─────────────────────────────────────────────
-# 4. ARCHITECTURE CNN
+# 4. CNN ARCHITECTURE
 # ─────────────────────────────────────────────
 class MoSLCNN(nn.Module):
     """
-    CNN à 3 couches convolutionnelles pour la classification MoSL.
-    Entrée: (batch, frames*3, 64, 64) = (batch, 30, 64, 64)
+    3-block 2D CNN for MoSL category classification.
+    Input: (batch, frames*3, 64, 64) = (batch, 30, 64, 64)
     """
 
     def __init__(self, num_classes, in_channels=FRAMES_PER_VIDEO * 3):
         super(MoSLCNN, self).__init__()
 
-        # Bloc convolutionnel 1
         self.conv1 = nn.Sequential(
             nn.Conv2d(in_channels, 32, kernel_size=3, padding=1),
             nn.BatchNorm2d(32),
             nn.ReLU(inplace=True),
-            nn.MaxPool2d(2, 2),          # 64 → 32
+            nn.MaxPool2d(2, 2),
             nn.Dropout2d(0.25),
         )
-
-        # Bloc convolutionnel 2
         self.conv2 = nn.Sequential(
             nn.Conv2d(32, 64, kernel_size=3, padding=1),
             nn.BatchNorm2d(64),
             nn.ReLU(inplace=True),
-            nn.MaxPool2d(2, 2),          # 32 → 16
+            nn.MaxPool2d(2, 2),
             nn.Dropout2d(0.25),
         )
-
-        # Bloc convolutionnel 3
         self.conv3 = nn.Sequential(
             nn.Conv2d(64, 128, kernel_size=3, padding=1),
             nn.BatchNorm2d(128),
             nn.ReLU(inplace=True),
-            nn.MaxPool2d(2, 2),          # 16 → 8
+            nn.MaxPool2d(2, 2),
             nn.Dropout2d(0.25),
         )
-
-        # Classificateur fully-connected
         self.classifier = nn.Sequential(
             nn.Flatten(),
             nn.Linear(128 * 8 * 8, 256),
@@ -195,12 +187,11 @@ class MoSLCNN(nn.Module):
         x = self.conv1(x)
         x = self.conv2(x)
         x = self.conv3(x)
-        x = self.classifier(x)
-        return x
+        return self.classifier(x)
 
 
 # ─────────────────────────────────────────────
-# 5. BOUCLE D'ENTRAÎNEMENT
+# 5. TRAINING LOOP
 # ─────────────────────────────────────────────
 def train_one_epoch(model, loader, criterion, optimizer):
     model.train()
@@ -208,7 +199,6 @@ def train_one_epoch(model, loader, criterion, optimizer):
 
     for inputs, labels in loader:
         inputs, labels = inputs.to(DEVICE), labels.to(DEVICE)
-
         optimizer.zero_grad()
         outputs = model(inputs)
         loss = criterion(outputs, labels)
@@ -246,70 +236,61 @@ def evaluate(model, loader, criterion):
 
 
 # ─────────────────────────────────────────────
-# 6. VISUALISATIONS
+# 6. VISUALIZATIONS
 # ─────────────────────────────────────────────
 def plot_training_curves(history):
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-
     epochs_range = range(1, len(history["train_loss"]) + 1)
 
-    # Courbe de perte
     axes[0].plot(epochs_range, history["train_loss"], label="Train Loss", color="steelblue")
     axes[0].plot(epochs_range, history["val_loss"],   label="Val Loss",   color="tomato")
-    axes[0].set_title("Perte (Loss)")
+    axes[0].set_title("Loss")
     axes[0].set_xlabel("Epoch")
     axes[0].set_ylabel("Loss")
     axes[0].legend()
     axes[0].grid(True, alpha=0.3)
 
-    # Courbe d'accuracy
     axes[1].plot(epochs_range, history["train_acc"], label="Train Acc", color="steelblue")
     axes[1].plot(epochs_range, history["val_acc"],   label="Val Acc",   color="tomato")
-    axes[1].set_title("Précision (Accuracy)")
+    axes[1].set_title("Accuracy")
     axes[1].set_xlabel("Epoch")
     axes[1].set_ylabel("Accuracy")
     axes[1].legend()
     axes[1].grid(True, alpha=0.3)
 
     plt.tight_layout()
-    plt.savefig("training_curves.png", dpi=150)
-    plt.show()
-    print("Courbes sauvegardées → training_curves.png")
+    out = os.path.join(OUTPUT_DIR, "training_curves.png")
+    plt.savefig(out, dpi=150)
+    plt.close()
+    print(f"Saved: {out}")
 
 
 def plot_confusion_matrix(y_true, y_pred, categories):
     cm = confusion_matrix(y_true, y_pred)
     plt.figure(figsize=(8, 6))
-    sns.heatmap(
-        cm,
-        annot=True,
-        fmt="d",
-        cmap="Blues",
-        xticklabels=categories,
-        yticklabels=categories,
-    )
-    plt.title("Matrice de Confusion")
-    plt.ylabel("Vraie classe")
-    plt.xlabel("Classe prédite")
+    sns.heatmap(cm, annot=True, fmt="d", cmap="Blues",
+                xticklabels=categories, yticklabels=categories)
+    plt.title("Confusion Matrix")
+    plt.ylabel("True label")
+    plt.xlabel("Predicted label")
     plt.tight_layout()
-    plt.savefig("confusion_matrix.png", dpi=150)
-    plt.show()
-    print("Matrice sauvegardée → confusion_matrix.png")
+    out = os.path.join(OUTPUT_DIR, "confusion_matrix.png")
+    plt.savefig(out, dpi=150)
+    plt.close()
+    print(f"Saved: {out}")
 
 
 # ─────────────────────────────────────────────
-# 7. PIPELINE PRINCIPAL
+# 7. MAIN PIPELINE
 # ─────────────────────────────────────────────
 def main():
-    # ── Chargement ──────────────────────────
     print("=" * 55)
-    print("  MoSL Classification — Chargement du dataset")
+    print("  MoSL Classification — Loading dataset")
     print("=" * 55)
     X, y = load_dataset(DATASET_PATH, CATEGORIES)
-    print(f"\nDataset chargé: {X.shape[0]} vidéos | forme: {X.shape}")
-    print(f"Distribution des classes: { {CATEGORIES[i]: int((y == i).sum()) for i in range(len(CATEGORIES))} }")
+    print(f"\nDataset loaded: {X.shape[0]} videos | shape: {X.shape}")
+    print(f"Class distribution: { {CATEGORIES[i]: int((y == i).sum()) for i in range(len(CATEGORIES))} }")
 
-    # ── Split train / test ───────────────────
     X_train, X_test, y_train, y_test = train_test_split(
         X, y, test_size=TEST_SIZE, random_state=RANDOM_SEED, stratify=y
     )
@@ -317,22 +298,19 @@ def main():
 
     train_dataset = SignLanguageDataset(X_train, y_train)
     test_dataset  = SignLanguageDataset(X_test,  y_test)
+    train_loader  = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True,  num_workers=0)
+    test_loader   = DataLoader(test_dataset,  batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
 
-    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True,  num_workers=0)
-    test_loader  = DataLoader(test_dataset,  batch_size=BATCH_SIZE, shuffle=False, num_workers=0)
-
-    # ── Modèle ──────────────────────────────
     model     = MoSLCNN(num_classes=len(CATEGORIES)).to(DEVICE)
     criterion = nn.CrossEntropyLoss()
     optimizer = optim.Adam(model.parameters(), lr=LEARNING_RATE, weight_decay=1e-4)
     scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=10, gamma=0.5)
 
     total_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
-    print(f"\nModèle: {total_params:,} paramètres entraînables")
+    print(f"\nModel: {total_params:,} trainable parameters")
 
-    # ── Entraînement ────────────────────────
     print("\n" + "=" * 55)
-    print("  Entraînement")
+    print("  Training")
     print("=" * 55)
 
     history = {"train_loss": [], "train_acc": [], "val_loss": [], "val_acc": []}
@@ -348,12 +326,10 @@ def main():
         history["val_loss"].append(val_loss)
         history["val_acc"].append(val_acc)
 
-        # Sauvegarde du meilleur modèle
         if val_acc > best_val_acc:
             best_val_acc = val_acc
             torch.save(model.state_dict(), MODEL_SAVE_PATH)
 
-        # Affichage toutes les 5 epochs
         if epoch % 5 == 0 or epoch == 1:
             print(
                 f"  Epoch {epoch:3d}/{EPOCHS} | "
@@ -361,28 +337,25 @@ def main():
                 f"Val Loss: {val_loss:.4f} | Val Acc: {val_acc:.4f}"
             )
 
-    print(f"\nMeilleure Val Accuracy: {best_val_acc:.4f}")
-    print(f"Modèle sauvegardé → {MODEL_SAVE_PATH}")
+    print(f"\nBest Val Accuracy: {best_val_acc:.4f}")
+    print(f"Model saved: {MODEL_SAVE_PATH}")
 
-    # ── Évaluation finale ───────────────────
     print("\n" + "=" * 55)
-    print("  Évaluation finale sur le jeu de test")
+    print("  Final evaluation on test set")
     print("=" * 55)
 
-    # Charger le meilleur modèle
     model.load_state_dict(torch.load(MODEL_SAVE_PATH, map_location=DEVICE))
     _, test_acc, y_pred, y_true = evaluate(model, test_loader, criterion)
 
     print(f"\nTest Accuracy: {test_acc:.4f} ({test_acc * 100:.2f}%)")
-    print("\nRapport de classification:")
+    print("\nClassification report:")
     print(classification_report(y_true, y_pred, target_names=CATEGORIES))
 
-    # ── Visualisations ──────────────────────
     plot_training_curves(history)
     plot_confusion_matrix(y_true, y_pred, CATEGORIES)
 
     print("\n" + "=" * 55)
-    print("  Terminé.")
+    print("  Done.")
     print("=" * 55)
 
 
